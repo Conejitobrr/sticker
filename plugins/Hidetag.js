@@ -1,7 +1,7 @@
 'use strict';
 
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-const { unwrapMessage } = require('../lib/utils');
+const { unwrapMessage, cleanNumber } = require('../lib/utils');
 
 async function downloadToBuffer(media, type) {
   const stream = await downloadContentFromMessage(media, type);
@@ -10,23 +10,56 @@ async function downloadToBuffer(media, type) {
   return Buffer.concat(chunks);
 }
 
+function isUserAdminInParticipants(sender, participants = []) {
+  const senderNum = cleanNumber(sender);
+  if (!senderNum) return false;
+
+  return participants.some(p => {
+    if (p.admin !== 'admin' && p.admin !== 'superadmin') return false;
+    return (
+      cleanNumber(p.id) === senderNum ||
+      cleanNumber(p.lid) === senderNum ||
+      cleanNumber(p.phoneNumber) === senderNum
+    );
+  });
+}
+
 module.exports = {
   name: 'hidetag',
   aliases: ['notify', 'notificar', 'tag', 'todos'],
   category: 'moderación & grupo',
-  desc: 'Menciona a todos los miembros del grupo de forma invisible (soporta texto y multimedia)',
+  desc: 'Menciona a todos los miembros del grupo de forma invisible (Solo Admins - Uso ilimitado)',
 
-  execute: async ({ sock, msg, remoteJid, args, fromGroup, isAdmin, isOwner, participants, reply }) => {
+  execute: async ({ sock, msg, remoteJid, sender, args, fromGroup, isAdmin, isOwner, participants, reply }) => {
     try {
       if (!fromGroup) return reply('❌ Este comando solo funciona en grupos.');
-      if (!isAdmin && !isOwner) return reply('❌ Solo los administradores o el Owner pueden usar *.hidetag*.');
 
-      let groupParticipants = participants;
-      if (!Array.isArray(groupParticipants) || !groupParticipants.length) {
+      let groupParticipants = Array.isArray(participants) ? participants : [];
+      if (!groupParticipants.length) {
         const meta = sock.getCachedGroupMetadata
           ? await sock.getCachedGroupMetadata(remoteJid, true)
           : await sock.groupMetadata(remoteJid);
         groupParticipants = meta?.participants || [];
+      }
+
+      // 🛡️ Verificación estricta de administrador (compatible con @lid y @s.whatsapp.net)
+      let verifiedAdmin = Boolean(isAdmin) || isUserAdminInParticipants(sender, groupParticipants);
+
+      // Si dio falso usando caché vieja, consulta fresca una vez por si acaban de darle admin
+      if (!verifiedAdmin && !isOwner) {
+        try {
+          const freshMeta = sock.getCachedGroupMetadata
+            ? await sock.getCachedGroupMetadata(remoteJid, true)
+            : await sock.groupMetadata(remoteJid);
+          if (freshMeta?.participants?.length) {
+            groupParticipants = freshMeta.participants;
+            verifiedAdmin = isUserAdminInParticipants(sender, groupParticipants);
+          }
+        } catch {}
+      }
+
+      if (!verifiedAdmin && !isOwner) {
+        return reply('❌ Este comando es exclusivo para *administradores* del grupo.');
       }
 
       const mentions = groupParticipants.map(p => p.id).filter(Boolean);
