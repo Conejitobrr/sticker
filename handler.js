@@ -566,7 +566,8 @@ async function messageHandler(sock, msg, store = {}) {
 
     if (fromGroup && groupData && groupData.bot === false && !isOwner && cmdKey !== 'config') return;
 
-    const spamReason = checkAntiSpam(remoteJid, senderNumber, fromGroup, isOwner);
+    const isUnlimitedAdminCmd = isAdmin && ['hidetag', 'notify', 'notificar', 'tag', 'todos'].includes(rawCommand);
+    const spamReason = checkAntiSpam(remoteJid, senderNumber, fromGroup, isOwner || isUnlimitedAdminCmd);
     if (spamReason) {
       if (config.debug) {
         console.log(chalk.yellow(`🛡️ [ANTI-SPAM] Comando .${rawCommand} ignorado (${spamReason}) para proteger la cuenta.\n`));
