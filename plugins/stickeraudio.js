@@ -24,8 +24,10 @@ if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
 
 const STICKER_PACK_NAME = '𝑺𝒊𝒓𝒊𝒖𝒔𝑩𝒐𝒕';
 const STICKER_AUTHOR = '';
-const MAX_VIDEO_SEC = 10;          // 10 segundos en calidad HD
-const MAX_WEBP_BYTES = 920 * 1024; // Techo seguro bajo el límite de 1 MB de WhatsApp
+const DEFAULT_VIDEO_SEC = 9;           // 9s @ 15fps = 135 frames (máxima nitidez y rapidez)
+const MAX_CUSTOM_SEC = 10;             // Permite pedir hasta 10s manual con .saudio 10
+const MAX_WEBP_BYTES = 950 * 1024;     // Techo seguro bajo 1 MB (deja margen para EXIF)
+const TARGET_WEBP_BYTES = 895 * 1024;  // Objetivo exacto cuando requiere ajuste en 2da pasada
 
 // Memoria temporal para combinar cualquier audio + sticker/foto/video (.saudio fijar)
 const pendingAudios = new Map();
@@ -261,7 +263,7 @@ async function probeMedia(filePath) {
     const duration = parseFloat(parsed.format?.duration || '0') || 0;
     return { hasAudio, duration, width, height };
   } catch {
-    return { hasAudio: true, duration: MAX_VIDEO_SEC, width: 0, height: 0 };
+    return { hasAudio: true, duration: DEFAULT_VIDEO_SEC, width: 0, height: 0 };
   }
 }
 
@@ -283,15 +285,14 @@ async function inspectExistingWebp(webpPath, stickerMeta = {}) {
   }
 }
 
-// 🖤 Detector seguro de rayas negras: solo recorta barras negras puras (limit=14) y simétricas
-// Evita recortar cielos nocturnos, suelos oscuros o videos ya encuadrados
-async function detectAutoCropSafe(filePath, meta = {}, isImage = false, maxSec = MAX_VIDEO_SEC) {
+// 🖤 Detector ultrarrápido y seguro de barras negras (solo recorta barras simétricas reales)
+async function detectAutoCropSafe(filePath, meta = {}, isImage = false, maxSec = DEFAULT_VIDEO_SEC) {
   try {
     if (!meta.width || !meta.height) return null;
 
     const clipDur = isImage ? 0 : Math.min(meta.duration || maxSec, maxSec);
     const samplePoints = (!isImage && clipDur > 2.5)
-      ? [clipDur * 0.20, clipDur * 0.65]
+      ? [clipDur * 0.25, clipDur * 0.70]
       : [0];
 
     let minX = Infinity;
@@ -303,10 +304,10 @@ async function detectAutoCropSafe(filePath, meta = {}, isImage = false, maxSec =
     for (const sec of samplePoints) {
       const args = isImage
         ? ['-i', filePath, '-vf', 'cropdetect=limit=14:round=2:reset=0', '-f', 'null', '-']
-        : ['-ss', sec.toFixed(2), '-i', filePath, '-frames:v', '4', '-vf', 'cropdetect=limit=14:round=2:reset=0', '-an', '-f', 'null', '-'];
+        : ['-ss', sec.toFixed(2), '-i', filePath, '-frames:v', '3', '-vf', 'cropdetect=limit=14:round=2:reset=0', '-an', '-f', 'null', '-'];
 
       try {
-        const { stderr } = await execFileAsync('ffmpeg', args, { maxBuffer: 4 * 1024 * 1024, timeout: 20000 });
+        const { stderr } = await execFileAsync('ffmpeg', args, { maxBuffer: 4 * 1024 * 1024, timeout: 15000 });
         const matches = [...String(stderr || '').matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
         if (!matches.length) continue;
 
@@ -333,7 +334,6 @@ async function detectAutoCropSafe(filePath, meta = {}, isImage = false, maxSec =
     const leftBar = Math.max(0, minX);
     const rightBar = Math.max(0, meta.width - maxRight);
 
-    // Exige barras negras reales en AMBOS extremos del eje (letterbox/pillarbox) para no comer escenas oscuras
     const validVertical =
       topBar >= 12 &&
       bottomBar >= 12 &&
@@ -364,39 +364,29 @@ async function detectAutoCropSafe(filePath, meta = {}, isImage = false, maxSec =
   }
 }
 
-// 🏆 MOTOR DE MÁXIMA CALIDAD ADAPTATIVA:
-// Siempre intenta primero la máxima nitidez (512×512 @ 15fps q=75 lanczos).
-// Solo si supera 920 KB analiza el exceso exacto y baja el mínimo necesario.
-async function buildAnimatedWebpBestQuality(inputPath, outputPath, maxSec = MAX_VIDEO_SEC, cropObj = null, noAlphaSquare = false) {
+// ⚡ MOTOR HD RÁPIDO Y ADAPTATIVO (512×512 @ 15fps hasta 9s):
+// Arranca en el punto óptimo para terminar en 1 sola pasada rápida.
+// Si supera 950 KB, calcula la calidad exacta para aprovechar al máximo el límite sin pixelar de más.
+async function buildAnimatedWebpFastHD(inputPath, outputPath, maxSec = DEFAULT_VIDEO_SEC, actualDuration = 0, cropObj = null, noAlphaSquare = false) {
   const codec = await getBestWebpAnimCodec();
+  const clipSec = actualDuration > 0 ? Math.min(maxSec, actualDuration) : maxSec;
 
-  const ladder = [
-    { size: 512, fps: 15, q: 75, level: 4 }, // 0: Máxima nitidez 512×512 @ 15fps
-    { size: 512, fps: 15, q: 62, level: 4 }, // 1: Muy alta calidad 512×512 @ 15fps
-    { size: 512, fps: 15, q: 50, level: 4 }, // 2: Alta calidad 512×512 @ 15fps
-    { size: 512, fps: 15, q: 38, level: 4 }, // 3: Nítido 512×512 @ 15fps
-    { size: 512, fps: 12, q: 42, level: 4 }, // 4: Mantiene 512×512 bajando solo FPS
-    { size: 512, fps: 12, q: 30, level: 4 }, // 5: 512×512 compacto
-    { size: 448, fps: 12, q: 34, level: 4 }, // 6: 448×448 nítido
-    { size: 384, fps: 12, q: 30, level: 4 }, // 7: 384×384 para escenas muy movidas
-    { size: 320, fps: 10, q: 26, level: 3 }  // 8: Último recurso garantizado < 920 KB
-  ];
+  // Calidad inicial adaptada a la duración para clavar < 950 KB en 1 pasada rápida
+  let size = 512;
+  let fps = 15;
+  let q = clipSec <= 4.5 ? 74 : clipSec <= 7.0 ? 60 : 52;
+  let level = 2;
 
   const cropPart = cropObj?.filter ? `${cropObj.filter},` : '';
-  let idx = 0;
-  let lastDim = 512;
+  const maxAttempts = 4;
 
-  while (idx < ladder.length) {
-    const p = ladder[idx];
-    lastDim = p.size;
-
-    // Sin Alpha (yuv420p) cuando es cuadrado o .saudio full -> máxima calidad y ~35% menos peso
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const scaleChain = noAlphaSquare
-      ? `scale=${p.size}:${p.size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${p.size}:${p.size},format=yuv420p`
-      : `scale=${p.size}:${p.size}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=${p.size}:${p.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+      ? `scale=${size}:${size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${size}:${size},format=yuv420p`
+      : `scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 
-    // fps primero para no desperdiciar CPU escalando fotogramas descartados
-    const vf = `fps=${p.fps},${cropPart}${scaleChain}`;
+    // fps va primero para escalar solo los 135 cuadros finales (3× más rápido)
+    const vf = `fps=${fps},${cropPart}${scaleChain}`;
 
     await execFileAsync('ffmpeg', [
       '-y',
@@ -406,37 +396,51 @@ async function buildAnimatedWebpBestQuality(inputPath, outputPath, maxSec = MAX_
       '-vf', vf,
       '-vcodec', codec,
       '-lossless', '0',
-      '-q:v', String(p.q),
-      '-compression_level', String(p.level),
+      '-q:v', String(q),
+      '-compression_level', String(level),
       '-preset', 'default',
       '-loop', '0',
       '-an',
       outputPath
     ], { timeout: 120000 });
 
-    if (fs.existsSync(outputPath)) {
-      const sizeBytes = fs.statSync(outputPath).size;
-      if (sizeBytes <= MAX_WEBP_BYTES) return p.size;
+    if (!fs.existsSync(outputPath)) continue;
 
-      // Analiza cuánto se pasó del límite y baja exactamente lo necesario (sin saltos bruscos)
-      const overshoot = sizeBytes / MAX_WEBP_BYTES;
-      let step = 1;
-      if (overshoot > 2.2) step = 4;
-      else if (overshoot > 1.65) step = 3;
-      else if (overshoot > 1.28) step = 2;
+    const sizeBytes = fs.statSync(outputPath).size;
+    if (sizeBytes <= MAX_WEBP_BYTES || attempt === maxAttempts) {
+      return size;
+    }
 
-      const nextIdx = idx + step;
-      if (nextIdx >= ladder.length && idx < ladder.length - 1) {
-        idx = ladder.length - 1;
+    // Cálculo proporcional exacto para bajar solo lo indispensable
+    const ratio = TARGET_WEBP_BYTES / sizeBytes;
+
+    if (size === 512 && fps === 15) {
+      const predictedQ = Math.min(q - 5, Math.round(q * Math.pow(ratio, 1.35)));
+      if (predictedQ >= 28) {
+        q = predictedQ;
       } else {
-        idx = nextIdx;
+        // Si 15fps exige demasiada compresión, baja a 12fps pero mantiene 512×512 nítido
+        fps = 12;
+        q = Math.max(24, Math.min(46, Math.round(q * Math.pow((TARGET_WEBP_BYTES * 1.25) / sizeBytes, 1.3))));
+      }
+    } else if (size === 512 && fps === 12) {
+      const predictedQ = Math.min(q - 5, Math.round(q * Math.pow(ratio, 1.35)));
+      if (predictedQ >= 22 && attempt < maxAttempts - 1) {
+        q = predictedQ;
+      } else {
+        size = 448;
+        q = Math.max(24, Math.min(38, Math.round(q * 0.95)));
       }
     } else {
-      idx++;
+      // Último salvavidas garantizado < 950 KB
+      size = 384;
+      fps = 10;
+      q = 24;
+      level = 1;
     }
   }
 
-  return lastDim;
+  return size;
 }
 
 async function buildStaticWebp(inputPath, outputPath, cropObj = null, noAlphaSquare = false) {
@@ -451,7 +455,7 @@ async function buildStaticWebp(inputPath, outputPath, cropObj = null, noAlphaSqu
     '-vcodec', 'libwebp',
     '-lossless', '0',
     '-q:v', '82',
-    '-compression_level', '4',
+    '-compression_level', '2',
     '-preset', 'picture',
     '-loop', '0',
     outputPath
@@ -478,7 +482,7 @@ module.exports = {
   name: 'saudio',
   aliases: ['stickeraudio', 'sa', 'sconaudio'],
   category: 'convertidores',
-  desc: 'Sticker con sonido HD adaptativo (máxima calidad posible hasta 10s sin romper el límite)',
+  desc: 'Sticker con sonido HD rápido (512×512 @ 15fps, 9s adaptativo sin romper el límite)',
 
   execute: async ({ sock, msg, remoteJid, sender, args, reply }) => {
     const tempFiles = [];
@@ -492,13 +496,13 @@ module.exports = {
       const forceFull = lowerArgs.includes('full') || lowerArgs.includes('cuadrado') || lowerArgs.includes('lleno');
       const isFijar = lowerArgs[0] === 'fijar' || lowerArgs[0] === 'audio';
 
-      // Permite limitar manualmente si se quiere menos de 10s (ej: .saudio 6)
+      // Por defecto 9s (máxima nitidez); opcionalmente permite 1–10s (ej: .saudio 10)
       const secToken = lowerArgs.find(a => /^\d{1,2}s?$/.test(a));
-      let targetSec = MAX_VIDEO_SEC;
+      let targetSec = DEFAULT_VIDEO_SEC;
       if (secToken) {
         const parsedSec = parseInt(secToken.replace('s', ''), 10);
         if (!isNaN(parsedSec) && parsedSec >= 1) {
-          targetSec = Math.min(MAX_VIDEO_SEC, parsedSec);
+          targetSec = Math.min(MAX_CUSTOM_SEC, parsedSec);
         }
       }
 
@@ -563,10 +567,10 @@ module.exports = {
 
       if (!info || !['video', 'image', 'sticker'].includes(info.kind)) {
         return reply(
-          `🔊 *STICKER CON AUDIO HD ADAPTATIVO (.saudio)* 🔊\n\n` +
+          `🔊 *STICKER CON AUDIO HD RÁPIDO (.saudio)* 🔊\n\n` +
           `📹 *Desde un video:*\n` +
-          `▪️ *.saudio* _(Máxima calidad posible en 512×512 @ 15fps hasta 10s + audio completo)_\n` +
-          `▪️ *.saudio full* _(recorte cuadrado 512×512 lleno sin transparencia)_\n` +
+          `▪️ *.saudio* _(512×512 @ 15fps hasta 9s en máxima nitidez + audio completo)_\n` +
+          `▪️ *.saudio full* _(cuadrado lleno 512×512 sin transparencia)_\n` +
           `▪️ *.saudio bordes* _(conserva barras negras originales)_\n\n` +
           `🎙️ *Fijar cualquier sonido y aplicarlo directo:*\n` +
           `1. Responde a un *video*, *MP3*, *nota de voz* o *sticker con sonido* con *.saudio fijar*\n` +
@@ -614,7 +618,7 @@ module.exports = {
         try { fs.unlinkSync(pending.path); } catch {}
         pendingAudios.delete(sender);
 
-      // 🎥 CASO B: VIDEO EN MÁXIMA CALIDAD ADAPTATIVA (hasta 10s + audio completo)
+      // 🎥 CASO B: VIDEO HD RÁPIDO (9s @ 15fps en 512×512 + audio completo)
       } else if (info.kind === 'video') {
         isAnimated = true;
 
@@ -653,13 +657,12 @@ module.exports = {
             : Math.max(1, Math.round((await probeMedia(audioOgg)).duration || 1));
         }
 
-        // Si el encuadre es cercano a cuadrado (ej. 1080×940) o pidió .saudio full, llena 512×512 sin Alpha
         const effW = autoCrop?.width || probe.width;
         const effH = autoCrop?.height || probe.height;
         const effRatio = (effW && effH) ? (effW / effH) : 0;
         const noAlphaSquare = forceFull || (effRatio >= 0.80 && effRatio <= 1.25);
 
-        const dim = await buildAnimatedWebpBestQuality(inputPath, rawWebp, targetSec, autoCrop, noAlphaSquare);
+        const dim = await buildAnimatedWebpFastHD(inputPath, rawWebp, targetSec, probe.duration, autoCrop, noAlphaSquare);
         width = dim;
         height = dim;
 
@@ -667,7 +670,7 @@ module.exports = {
         await execFileAsync('webpmux', ['-set', 'exif', exifPath, rawWebp, '-o', finalWebp]);
         webpBuffer = fs.readFileSync(finalWebp);
 
-      // 🖼️ CASO C: IMAGEN + AUDIO FIJADO (512×512 Lanczos)
+      // 🖼️ CASO C: IMAGEN + AUDIO FIJADO (512×512)
       } else {
         if (!pending) {
           return reply('❌ Una foto no tiene sonido. Responde primero a un audio, MP3, video o sticker con sonido usando *.saudio fijar* y luego a esta foto con *.saudio*.');
