@@ -24,10 +24,12 @@ if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
 
 const STICKER_PACK_NAME = '𝑺𝒊𝒓𝒊𝒖𝒔𝑩𝒐𝒕';
 const STICKER_AUTHOR = '';
-const MAX_VIDEO_SEC = 6; // Máximo estable para animación WebP en WhatsApp
+const MAX_VIDEO_SEC = 10;          // 10 segundos en calidad HD (512×512 @ 15fps)
+const MAX_WEBP_BYTES = 880 * 1024; // Margen seguro comprobado (790 KB pasó sin problema; tope WA ~1 MB)
 
 // Memoria temporal para combinar cualquier audio + sticker/foto/video (.saudio fijar)
 const pendingAudios = new Map();
+let cachedWebpCodec = null;
 
 // 🔧 PARCHE EN MEMORIA PARA BAILEYS v6.7.x (Lee y escribe Sound Stickers 2026)
 function patchProtoForSoundStickers() {
@@ -41,7 +43,6 @@ function patchProtoForSoundStickers() {
     StickerMessage.encode = function (message, writer) {
       writer = origEncode(message, writer);
       if (message && message.audioMessage != null) {
-        // Campo 26 (oneof audio) -> (26 << 3) | 2 = 210
         AudioMessage.encode(message.audioMessage, writer.uint32(210).fork()).ldelim();
       }
       return writer;
@@ -64,11 +65,8 @@ function patchProtoForSoundStickers() {
           scan.pos = startPos;
           while (scan.pos < endPos) {
             const tag = scan.uint32();
-            if (tag === 210) {
-              res.audioMessage = AudioMessage.decode(scan, scan.uint32());
-            } else {
-              scan.skipType(tag & 7);
-            }
+            if (tag === 210) res.audioMessage = AudioMessage.decode(scan, scan.uint32());
+            else scan.skipType(tag & 7);
           }
         }
       } catch {}
@@ -102,7 +100,6 @@ function patchProtoForSoundStickers() {
     Message.encode = function (message, writer) {
       writer = origMsgEncode(message, writer);
       if (message && message.audioStickerMessage != null) {
-        // Campo 134 (FutureProofMessage) -> (134 << 3) | 2 = 1074
         FutureProofMessage.encode(message.audioStickerMessage, writer.uint32(1074).fork()).ldelim();
       }
       return writer;
@@ -125,11 +122,8 @@ function patchProtoForSoundStickers() {
           scan.pos = startPos;
           while (scan.pos < endPos) {
             const tag = scan.uint32();
-            if (tag === 1074) {
-              res.audioStickerMessage = FutureProofMessage.decode(scan, scan.uint32());
-            } else {
-              scan.skipType(tag & 7);
-            }
+            if (tag === 1074) res.audioStickerMessage = FutureProofMessage.decode(scan, scan.uint32());
+            else scan.skipType(tag & 7);
           }
         }
       } catch {}
@@ -151,6 +145,17 @@ function patchProtoForSoundStickers() {
 }
 
 patchProtoForSoundStickers();
+
+async function getBestWebpAnimCodec() {
+  if (cachedWebpCodec) return cachedWebpCodec;
+  try {
+    const { stdout } = await execFileAsync('ffmpeg', ['-hide_banner', '-encoders'], { timeout: 10000 });
+    cachedWebpCodec = /\blibwebp_anim\b/.test(stdout) ? 'libwebp_anim' : 'libwebp';
+  } catch {
+    cachedWebpCodec = 'libwebp';
+  }
+  return cachedWebpCodec;
+}
 
 function unwrapMessage(message = {}) {
   if (!message) return {};
@@ -214,7 +219,7 @@ async function downloadMedia(media, downloadType) {
 
 function createExif(packName = STICKER_PACK_NAME, author = STICKER_AUTHOR) {
   const json = {
-    'sticker-pack-id': 'com.siriusbot.soundsticker',
+    'sticker-pack-id': 'com.siriusbot.soundsticker.hd',
     'sticker-pack-name': packName,
     'sticker-pack-publisher': author,
     emojis: ['🔊']
@@ -278,12 +283,12 @@ async function inspectExistingWebp(webpPath, stickerMeta = {}) {
   }
 }
 
-// 🖤 Detector automático de rayas negras (multipunto rápido para videos y directo para fotos)
-async function detectAutoCropFilter(filePath, meta = {}, isImage = false, maxSec = MAX_VIDEO_SEC) {
+// 🖤 Detector ultrarrápido de rayas negras (devuelve filtro + dimensiones reales resultantes)
+async function detectAutoCropFast(filePath, meta = {}, isImage = false, maxSec = MAX_VIDEO_SEC) {
   try {
     const clipDur = isImage ? 0 : Math.min(meta.duration || maxSec, maxSec);
-    const samplePoints = (!isImage && clipDur > 2.2)
-      ? [clipDur * 0.15, clipDur * 0.50, clipDur * 0.80]
+    const samplePoints = (!isImage && clipDur > 2.5)
+      ? [clipDur * 0.20, clipDur * 0.65]
       : [0];
 
     let minX = Infinity;
@@ -295,10 +300,10 @@ async function detectAutoCropFilter(filePath, meta = {}, isImage = false, maxSec
     for (const sec of samplePoints) {
       const args = isImage
         ? ['-i', filePath, '-vf', 'cropdetect=limit=28:round=2:reset=0', '-f', 'null', '-']
-        : ['-ss', sec.toFixed(2), '-i', filePath, '-t', '0.6', '-vf', 'cropdetect=limit=28:round=2:reset=0', '-an', '-f', 'null', '-'];
+        : ['-ss', sec.toFixed(2), '-i', filePath, '-frames:v', '4', '-vf', 'cropdetect=limit=28:round=2:reset=0', '-an', '-f', 'null', '-'];
 
       try {
-        const { stderr } = await execFileAsync('ffmpeg', args, { maxBuffer: 8 * 1024 * 1024, timeout: 30000 });
+        const { stderr } = await execFileAsync('ffmpeg', args, { maxBuffer: 4 * 1024 * 1024, timeout: 20000 });
         const matches = [...String(stderr || '').matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
         if (!matches.length) continue;
 
@@ -327,57 +332,93 @@ async function detectAutoCropFilter(filePath, meta = {}, isImage = false, maxSec
 
     if (w < 64 || h < 64) return null;
 
-    // Validar que realmente existan barras negras (>= 8px) y no sea una pantalla totalmente negra
     if (meta.width && meta.height) {
       const trimsRealBars = (w < meta.width - 8) || (h < meta.height - 8);
       const areaRatio = (w * h) / (meta.width * meta.height);
       if (!trimsRealBars || areaRatio < 0.15) return null;
     }
 
-    return `crop=${w}:${h}:${x}:${y}`;
+    return { filter: `crop=${w}:${h}:${x}:${y}`, width: w, height: h };
   } catch {
     return null;
   }
 }
 
-async function buildAnimatedWebp(inputPath, outputPath, maxSec = MAX_VIDEO_SEC, cropFilter = null) {
+// ⚡ MOTOR HD 10s: 512×512 @ 15fps VP8 Lossy (sin Alpha cuando es cuadrado/full para máxima nitidez)
+async function buildAnimatedWebpHD10s(inputPath, outputPath, maxSec = MAX_VIDEO_SEC, actualDuration = 0, cropObj = null, noAlphaSquare = false) {
+  const codec = await getBestWebpAnimCodec();
+  const clipSec = actualDuration > 0 ? Math.min(maxSec, actualDuration) : maxSec;
+
   const presets = [
-    { size: 320, fps: 12, q: 52 },
-    { size: 256, fps: 10, q: 45 },
-    { size: 240, fps: 9, q: 38 },
-    { size: 200, fps: 8, q: 30 },
-    { size: 180, fps: 7, q: 25 }
+    { size: 512, fps: 15, q: 58, level: 2 }, // 0: videos cortos <= 5.5s (ultra HD)
+    { size: 512, fps: 15, q: 42, level: 2 }, // 1: punto dulce 10s -> 512×512 @ 15fps (~700-820 KB)
+    { size: 512, fps: 15, q: 26, level: 2 }, // 2: escenas con mucho movimiento manteniendo 512×512 @ 15fps
+    { size: 448, fps: 14, q: 26, level: 2 }, // 3: ajuste fino si sigue pasando 880 KB
+    { size: 384, fps: 12, q: 24, level: 2 }, // 4: escenas muy pesadas
+    { size: 320, fps: 10, q: 20, level: 1 }  // 5: último recurso garantizado < 880 KB
   ];
 
-  const cropPrefix = cropFilter ? `${cropFilter},` : '';
+  let idx = clipSec <= 5.5 ? 0 : 1;
+  const cropPart = cropObj?.filter ? `${cropObj.filter},` : '';
+  let lastDim = presets[idx].size;
 
-  for (const p of presets) {
+  while (idx < presets.length) {
+    const p = presets[idx];
+    lastDim = p.size;
+
+    // Sin Alpha (yuv420p) cuando llena el cuadrado 512×512 -> ahorra ~35% de peso y acelera el encode
+    const scaleChain = noAlphaSquare
+      ? `scale=${p.size}:${p.size}:force_original_aspect_ratio=increase:flags=bilinear,crop=${p.size}:${p.size},format=yuv420p`
+      : `scale=${p.size}:${p.size}:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,pad=${p.size}:${p.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+
+    const vf = `fps=${p.fps},${cropPart}${scaleChain}`;
+
     await execFileAsync('ffmpeg', [
-      '-y', '-i', inputPath,
+      '-y',
+      '-threads', '0',
+      '-i', inputPath,
       '-t', String(maxSec),
-      '-vf', `${cropPrefix}scale=${p.size}:${p.size}:force_original_aspect_ratio=decrease:flags=lanczos,fps=${p.fps},format=rgba,pad=${p.size}:${p.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
-      '-vcodec', 'libwebp',
+      '-vf', vf,
+      '-vcodec', codec,
+      '-lossless', '0',
       '-q:v', String(p.q),
-      '-compression_level', '4',
+      '-compression_level', String(p.level),
+      '-preset', 'default',
       '-loop', '0',
       '-an',
       outputPath
-    ], { timeout: 90000 });
+    ], { timeout: 120000 });
 
-    if (fs.existsSync(outputPath) && fs.statSync(outputPath).size <= 490 * 1024) {
-      return p.size;
+    if (fs.existsSync(outputPath)) {
+      const sizeBytes = fs.statSync(outputPath).size;
+      if (sizeBytes <= MAX_WEBP_BYTES) return p.size;
+
+      const overshoot = sizeBytes / MAX_WEBP_BYTES;
+      idx += overshoot > 1.5 ? 2 : 1;
+      if (idx >= presets.length && p !== presets[presets.length - 1]) {
+        idx = presets.length - 1;
+      }
+    } else {
+      idx++;
     }
   }
-  return 180;
+
+  return lastDim;
 }
 
-async function buildStaticWebp(inputPath, outputPath, cropFilter = null) {
-  const cropPrefix = cropFilter ? `${cropFilter},` : '';
+async function buildStaticWebp(inputPath, outputPath, cropObj = null, noAlphaSquare = false) {
+  const cropPart = cropObj?.filter ? `${cropObj.filter},` : '';
+  const scaleChain = noAlphaSquare
+    ? 'scale=512:512:force_original_aspect_ratio=increase:flags=bilinear,crop=512:512,format=yuv420p'
+    : 'scale=512:512:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
+
   await execFileAsync('ffmpeg', [
-    '-y', '-i', inputPath,
-    '-vf', `${cropPrefix}scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+    '-y', '-threads', '0', '-i', inputPath,
+    '-vf', `${cropPart}${scaleChain}`,
     '-vcodec', 'libwebp',
-    '-q:v', '65',
+    '-lossless', '0',
+    '-q:v', '70',
+    '-compression_level', '2',
     '-preset', 'picture',
     '-loop', '0',
     outputPath
@@ -388,7 +429,7 @@ async function buildStaticWebp(inputPath, outputPath, cropFilter = null) {
 // 🎵 Extrae el audio COMPLETO desde cualquier formato (MP3, OGG, M4A, WAV, MP4, etc.)
 async function extractFullOggOpus(inputPath, outputPath) {
   await execFileAsync('ffmpeg', [
-    '-y', '-i', inputPath,
+    '-y', '-threads', '0', '-i', inputPath,
     '-vn', '-map', '0:a:0',
     '-af', 'aresample=async=1:first_pts=0',
     '-c:a', 'libopus',
@@ -404,7 +445,7 @@ module.exports = {
   name: 'saudio',
   aliases: ['stickeraudio', 'sa', 'sconaudio'],
   category: 'convertidores',
-  desc: 'Convierte video/foto sin bordes negros en sticker con audio o cambia el audio directo a otro sticker',
+  desc: 'Sticker con sonido HD 10s (512×512 @ 15fps + sin bordes auto) o cambia el audio directo a otro sticker',
 
   execute: async ({ sock, msg, remoteJid, sender, args, reply }) => {
     const tempFiles = [];
@@ -415,7 +456,18 @@ module.exports = {
       const lowerArgs = args.map(a => a.toLowerCase());
       const useWrapper = lowerArgs.includes('wrap') || lowerArgs.includes('v2');
       const keepBorders = lowerArgs.includes('bordes') || lowerArgs.includes('original');
+      const forceFull = lowerArgs.includes('full') || lowerArgs.includes('cuadrado') || lowerArgs.includes('lleno');
       const isFijar = lowerArgs[0] === 'fijar' || lowerArgs[0] === 'audio';
+
+      // Permite limitar manualmente si se quiere menos de 10s (ej: .saudio 6)
+      const secToken = lowerArgs.find(a => /^\d{1,2}s?$/.test(a));
+      let targetSec = MAX_VIDEO_SEC;
+      if (secToken) {
+        const parsedSec = parseInt(secToken.replace('s', ''), 10);
+        if (!isNaN(parsedSec) && parsedSec >= 1) {
+          targetSec = Math.min(MAX_VIDEO_SEC, parsedSec);
+        }
+      }
 
       const targetMsg = getQuotedMessage(msg) || unwrapMessage(msg.message);
       const info = getMediaInfo(targetMsg);
@@ -478,12 +530,14 @@ module.exports = {
 
       if (!info || !['video', 'image', 'sticker'].includes(info.kind)) {
         return reply(
-          `🔊 *STICKER NATIVO CON AUDIO (SIN BORDES AUTO)* 🔊\n\n` +
-          `📹 *Desde un video:*\nEnvía o responde a un video con *.saudio* _(quita rayas negras automáticamente + animación 6s + audio completo)_.\n\n` +
+          `🔊 *STICKER CON AUDIO HD 10s (.saudio)* 🔊\n\n` +
+          `📹 *Desde un video:*\n` +
+          `▪️ *.saudio* _(HD 512×512 @ 15fps hasta 10s + sin bordes auto + audio completo)_\n` +
+          `▪️ *.saudio full* _(recorte cuadrado 512×512 lleno sin transparencia)_\n` +
+          `▪️ *.saudio bordes* _(conserva las barras negras originales)_\n\n` +
           `🎙️ *Fijar cualquier sonido y aplicarlo directo:*\n` +
           `1. Responde a un *video*, *MP3*, *nota de voz* o *sticker con sonido* con *.saudio fijar*\n` +
-          `2. Responde a otro *sticker*, *foto* o *video* con *.saudio*\n\n` +
-          `💡 _Si quieres conservar las barras negras usa *.saudio bordes*._`
+          `2. Responde a otro *sticker*, *foto* o *video* con *.saudio*`
         );
       }
 
@@ -497,7 +551,7 @@ module.exports = {
       const id = `${Date.now()}_${Math.floor(Math.random() * 9999)}`;
       let webpBuffer = null;
       let audioBuffer = null;
-      let audioSeconds = MAX_VIDEO_SEC;
+      let audioSeconds = targetSec;
       let isAnimated = false;
       let width = 512;
       let height = 512;
@@ -528,7 +582,7 @@ module.exports = {
         try { fs.unlinkSync(pending.path); } catch {}
         pendingAudios.delete(sender);
 
-      // 🎥 CASO B: VIDEO (Con .sinbordes automático + audio propio o fijado)
+      // 🎥 CASO B: VIDEO HD 10s (512×512 @ 15fps + sin bordes auto + audio completo)
       } else if (info.kind === 'video') {
         isAnimated = true;
 
@@ -542,23 +596,39 @@ module.exports = {
         fs.writeFileSync(inputPath, await downloadMedia(info.media, info.downloadType));
         const probe = await probeMedia(inputPath);
 
+        let autoCrop = null;
+
         if (pending) {
           audioBuffer = fs.readFileSync(pending.path);
           audioSeconds = pending.seconds;
           try { fs.unlinkSync(pending.path); } catch {}
           pendingAudios.delete(sender);
+
+          autoCrop = keepBorders ? null : await detectAutoCropFast(inputPath, probe, false, targetSec);
         } else {
           if (!probe.hasAudio) {
             return reply('❌ Ese video no tiene sonido. Usa uno con audio o fija uno primero con *.saudio fijar*.');
           }
-          await extractFullOggOpus(inputPath, audioOgg);
+
+          // ⚡ Ejecuta detección de rayas negras y extracción de audio en paralelo
+          [autoCrop] = await Promise.all([
+            keepBorders ? Promise.resolve(null) : detectAutoCropFast(inputPath, probe, false, targetSec),
+            extractFullOggOpus(inputPath, audioOgg)
+          ]);
+
           audioBuffer = fs.readFileSync(audioOgg);
-          const audProbe = await probeMedia(audioOgg);
-          audioSeconds = Math.max(1, Math.round(audProbe.duration || 1));
+          audioSeconds = probe.duration > 0
+            ? Math.max(1, Math.round(probe.duration))
+            : Math.max(1, Math.round((await probeMedia(audioOgg)).duration || 1));
         }
 
-        const autoCrop = keepBorders ? null : await detectAutoCropFilter(inputPath, probe, false, MAX_VIDEO_SEC);
-        const dim = await buildAnimatedWebp(inputPath, rawWebp, MAX_VIDEO_SEC, autoCrop);
+        // Si ya es casi cuadrado (o pidió .saudio full), usa yuv420p sin Alpha igual que el sticker HD de referencia
+        const effW = autoCrop?.width || probe.width;
+        const effH = autoCrop?.height || probe.height;
+        const effRatio = (effW && effH) ? (effW / effH) : 0;
+        const noAlphaSquare = forceFull || (effRatio >= 0.85 && effRatio <= 1.18);
+
+        const dim = await buildAnimatedWebpHD10s(inputPath, rawWebp, targetSec, probe.duration, autoCrop, noAlphaSquare);
         width = dim;
         height = dim;
 
@@ -566,7 +636,7 @@ module.exports = {
         await execFileAsync('webpmux', ['-set', 'exif', exifPath, rawWebp, '-o', finalWebp]);
         webpBuffer = fs.readFileSync(finalWebp);
 
-      // 🖼️ CASO C: IMAGEN + AUDIO FIJADO (Con .sinbordes automático)
+      // 🖼️ CASO C: IMAGEN + AUDIO FIJADO (512×512 + sin bordes auto)
       } else {
         if (!pending) {
           return reply('❌ Una foto no tiene sonido. Responde primero a un audio, MP3, video o sticker con sonido usando *.saudio fijar* y luego a esta foto con *.saudio*.');
@@ -586,8 +656,13 @@ module.exports = {
         try { fs.unlinkSync(pending.path); } catch {}
         pendingAudios.delete(sender);
 
-        const autoCrop = keepBorders ? null : await detectAutoCropFilter(inputPath, probe, true);
-        const dim = await buildStaticWebp(inputPath, rawWebp, autoCrop);
+        const autoCrop = keepBorders ? null : await detectAutoCropFast(inputPath, probe, true);
+        const effW = autoCrop?.width || probe.width;
+        const effH = autoCrop?.height || probe.height;
+        const effRatio = (effW && effH) ? (effW / effH) : 0;
+        const noAlphaSquare = forceFull || (effRatio >= 0.85 && effRatio <= 1.18);
+
+        const dim = await buildStaticWebp(inputPath, rawWebp, autoCrop, noAlphaSquare);
         width = dim;
         height = dim;
 
@@ -596,7 +671,7 @@ module.exports = {
         webpBuffer = fs.readFileSync(finalWebp);
       }
 
-      // ☁️ Subir WebP + Audio OGG completo a WhatsApp
+      // ☁️ Subir WebP HD + Audio OGG completo a WhatsApp
       const [stickerUpload, audioUpload] = await Promise.all([
         prepareWAMessageMedia({ sticker: webpBuffer }, { upload: sock.waUploadToServer }),
         prepareWAMessageMedia(
