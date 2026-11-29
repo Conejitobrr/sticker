@@ -171,7 +171,6 @@ function enforceCleanWebpFrames(buf) {
       const fh = 1 + (buf[payload + 9] | (buf[payload + 10] << 8) | (buf[payload + 11] << 16));
 
       if (fx === 0 && fy === 0 && fw === canvasW && fh === canvasH) {
-        // Bit 1 (0x02) = Do Not Blend -> sobrescribe 100% del cuadro anterior sin arrastrar píxeles
         buf[payload + 15] = (buf[payload + 15] & 0xFC) | 0x02;
       }
     }
@@ -308,76 +307,68 @@ async function inspectExistingWebp(webpPath, stickerMeta = {}) {
   }
 }
 
-// 🖤 Detector exprés y seguro de barras negras:
-// - Se omite al instante si el video ya es cuadrado o casi cuadrado (ahorra tiempo y protege cielos oscuros)
-// - Solo recorta barras negras puras (limit=14) y simétricas en videos verticales u horizontales
-async function detectAutoCropExpress(filePath, meta = {}, isImage = false, maxSec = DEFAULT_VIDEO_SEC) {
+// 🖤 Detector natural idéntico a .sinbordes (multipunto en paralelo con limit=28)
+// Detecta cualquier barra negra (arriba, abajo, lados o desiguales) sin perder velocidad
+async function detectAutoCropSinBordes(filePath, meta = {}, isImage = false, maxSec = DEFAULT_VIDEO_SEC) {
   try {
-    if (!meta.width || !meta.height) return null;
-
-    const ratio = meta.width / meta.height;
-    if (ratio >= 0.82 && ratio <= 1.22) return null;
-
     const clipDur = isImage ? 0 : Math.min(meta.duration || maxSec, maxSec);
-    const sampleSec = (!isImage && clipDur > 1.5) ? (clipDur * 0.45).toFixed(2) : '0';
+    const samplePoints = (!isImage && clipDur > 2.5)
+      ? [clipDur * 0.15, clipDur * 0.50, clipDur * 0.80]
+      : [0];
 
-    const args = isImage
-      ? ['-i', filePath, '-vf', 'cropdetect=limit=14:round=2:reset=0', '-f', 'null', '-']
-      : ['-ss', sampleSec, '-i', filePath, '-frames:v', '2', '-vf', 'cropdetect=limit=14:round=2:reset=0', '-an', '-f', 'null', '-'];
+    const boxes = await Promise.all(samplePoints.map(async (sec) => {
+      const args = isImage
+        ? ['-i', filePath, '-vf', 'cropdetect=limit=28:round=2:reset=0', '-f', 'null', '-']
+        : ['-ss', sec.toFixed(2), '-i', filePath, '-t', '0.8', '-vf', 'cropdetect=limit=28:round=2:reset=0', '-an', '-f', 'null', '-'];
 
-    const { stderr } = await execFileAsync('ffmpeg', args, { maxBuffer: 4 * 1024 * 1024, timeout: 10000 });
-    const matches = [...String(stderr || '').matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
-    if (!matches.length) return null;
+      try {
+        const { stderr } = await execFileAsync('ffmpeg', args, { maxBuffer: 6 * 1024 * 1024, timeout: 15000 });
+        const matches = [...String(stderr || '').matchAll(/crop=(\d+):(\d+):(\d+):(\d+)/g)];
+        if (!matches.length) return null;
 
-    const last = matches[matches.length - 1];
-    const w = Number(last[1]);
-    const h = Number(last[2]);
-    const x = Number(last[3]);
-    const y = Number(last[4]);
+        const last = matches[matches.length - 1];
+        const w = Number(last[1]);
+        const h = Number(last[2]);
+        const x = Number(last[3]);
+        const y = Number(last[4]);
+
+        return (w >= 64 && h >= 64) ? { w, h, x, y } : null;
+      } catch {
+        return null;
+      }
+    }));
+
+    const validBoxes = boxes.filter(Boolean);
+    if (!validBoxes.length) return null;
+
+    const minX = Math.min(...validBoxes.map(b => b.x));
+    const minY = Math.min(...validBoxes.map(b => b.y));
+    const maxRight = Math.max(...validBoxes.map(b => b.x + b.w));
+    const maxBottom = Math.max(...validBoxes.map(b => b.y + b.h));
+
+    const x = minX - (minX % 2);
+    const y = minY - (minY % 2);
+    const w = (maxRight - x) - ((maxRight - x) % 2);
+    const h = (maxBottom - y) - ((maxBottom - y) % 2);
 
     if (w < 64 || h < 64) return null;
 
-    const topBar = Math.max(0, y);
-    const bottomBar = Math.max(0, meta.height - (y + h));
-    const leftBar = Math.max(0, x);
-    const rightBar = Math.max(0, meta.width - (x + w));
+    if (meta.width && meta.height) {
+      const hasRealBars = (w < meta.width - 8) || (h < meta.height - 8);
+      const areaRatio = (w * h) / (meta.width * meta.height);
+      if (!hasRealBars || areaRatio < 0.15) return null;
+    }
 
-    const validVertical =
-      topBar >= 16 &&
-      bottomBar >= 16 &&
-      (Math.min(topBar, bottomBar) / Math.max(topBar, bottomBar)) >= 0.50;
-
-    const validHorizontal =
-      leftBar >= 16 &&
-      rightBar >= 16 &&
-      (Math.min(leftBar, rightBar) / Math.max(leftBar, rightBar)) >= 0.50;
-
-    if (!validVertical && !validHorizontal) return null;
-
-    const finalX = validHorizontal ? (leftBar - (leftBar % 2)) : 0;
-    const finalY = validVertical ? (topBar - (topBar % 2)) : 0;
-    const rawW = validHorizontal ? ((x + w) - finalX) : meta.width;
-    const rawH = validVertical ? ((y + h) - finalY) : meta.height;
-    const finalW = rawW - (rawW % 2);
-    const finalH = rawH - (rawH % 2);
-
-    if (finalW < 64 || finalH < 64) return null;
-    if ((finalW * finalH) / (meta.width * meta.height) < 0.20) return null;
-
-    return { filter: `crop=${finalW}:${finalH}:${finalX}:${finalY}`, width: finalW, height: finalH };
+    return { filter: `crop=${w}:${h}:${x}:${y}`, width: w, height: h };
   } catch {
     return null;
   }
 }
 
-// 🏆 MOTOR PRO CERO MANCHAS (100% cuadros independientes con -vcodec libwebp):
-// - NO usa libwebp_anim (adiós parches congelados y siluetas tiesas)
-// - NO usa hqdn3d (adiós efecto fantasma)
-// - Máxima nitidez 512×512 @ 15fps con ajuste fino solo si supera 950 KB
+// 🏆 MOTOR PRO CERO MANCHAS (100% cuadros independientes con -vcodec libwebp)
 async function buildAnimatedWebpPureClean(inputPath, outputPath, maxSec = DEFAULT_VIDEO_SEC, actualDuration = 0, cropObj = null, noAlphaSquare = false) {
   const clipSec = actualDuration > 0 ? Math.min(maxSec, actualDuration) : maxSec;
 
-  // Punto de arranque calibrado para salir nítido en 1 sola pasada rápida
   let size = 512;
   let fps = 15;
   let q = clipSec <= 4.5 ? 70 : clipSec <= 6.8 ? 56 : 46;
@@ -391,7 +382,6 @@ async function buildAnimatedWebpPureClean(inputPath, outputPath, maxSec = DEFAUL
       ? `scale=${size}:${size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${size}:${size},format=yuv420p`
       : `scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 
-    // fps primero para no escalar cuadros que no se usarán
     const vf = `fps=${fps},${cropPart}${scaleChain}`;
 
     await execFileAsync('ffmpeg', [
@@ -417,7 +407,6 @@ async function buildAnimatedWebpPureClean(inputPath, outputPath, maxSec = DEFAUL
       return size;
     }
 
-    // Cálculo proporcional exacto: mantiene la mejor calidad posible sin romper 950 KB
     const ratio = TARGET_WEBP_BYTES / sizeBytes;
 
     if (size === 512 && fps === 15) {
@@ -425,7 +414,6 @@ async function buildAnimatedWebpPureClean(inputPath, outputPath, maxSec = DEFAUL
       if (predictedQ >= 34) {
         q = predictedQ;
       } else {
-        // Baja a 12fps antes que sacrificar nitidez por debajo de q=34
         fps = 12;
         q = Math.max(34, Math.min(50, Math.round(q * Math.pow((TARGET_WEBP_BYTES * 1.25) / sizeBytes, 1.2))));
       }
@@ -492,7 +480,7 @@ module.exports = {
   name: 'saudio',
   aliases: ['stickeraudio', 'sa', 'sconaudio'],
   category: 'convertidores',
-  desc: 'Sticker con sonido HD puro (cuadros independientes 512×512 @ 15fps, cero manchas y rápido)',
+  desc: 'Sticker con sonido HD puro (cuadros independientes 512×512 @ 15fps, sin bordes natural y cero manchas)',
 
   execute: async ({ sock, msg, remoteJid, sender, args, reply }) => {
     const tempFiles = [];
@@ -578,7 +566,7 @@ module.exports = {
         return reply(
           `🔊 *STICKER CON AUDIO HD PURO (.saudio)* 🔊\n\n` +
           `📹 *Desde un video:*\n` +
-          `▪️ *.saudio* _(512×512 @ 15fps hasta 9s, cero manchas + audio completo)_\n` +
+          `▪️ *.saudio* _(512×512 @ 15fps hasta 9s, sin bordes automático + audio completo)_\n` +
           `▪️ *.saudio 10* _(hasta 10s)_\n` +
           `▪️ *.saudio full* _(recorte cuadrado lleno 512×512)_\n` +
           `▪️ *.saudio bordes* _(conserva barras negras originales)_\n\n` +
@@ -628,7 +616,7 @@ module.exports = {
         try { fs.unlinkSync(pending.path); } catch {}
         pendingAudios.delete(sender);
 
-      // 🎥 CASO B: VIDEO HD PURO (Cuadros independientes, cero manchas, paralelo)
+      // 🎥 CASO B: VIDEO HD PURO (Sin bordes natural + cuadros independientes en paralelo)
       } else if (info.kind === 'video') {
         isAnimated = true;
 
@@ -654,11 +642,10 @@ module.exports = {
           if (!probe.hasAudio) {
             return reply('❌ Ese video no tiene sonido. Usa uno con audio o fija uno primero con *.saudio fijar*.');
           }
-          // Arranca extracción de audio en paralelo de forma segura
           audioTask = extractFullOggOpus(inputPath, audioOgg).catch(err => { audioError = err; });
         }
 
-        const autoCrop = keepBorders ? null : await detectAutoCropExpress(inputPath, probe, false, targetSec);
+        const autoCrop = keepBorders ? null : await detectAutoCropSinBordes(inputPath, probe, false, targetSec);
 
         const effW = autoCrop?.width || probe.width;
         const effH = autoCrop?.height || probe.height;
@@ -686,7 +673,7 @@ module.exports = {
         await execFileAsync('webpmux', ['-set', 'exif', exifPath, rawWebp, '-o', finalWebp]);
         webpBuffer = enforceCleanWebpFrames(fs.readFileSync(finalWebp));
 
-      // 🖼️ CASO C: IMAGEN + AUDIO FIJADO (512×512)
+      // 🖼️ CASO C: IMAGEN + AUDIO FIJADO (512×512 + sin bordes natural)
       } else {
         if (!pending) {
           return reply('❌ Una foto no tiene sonido. Responde primero a un audio, MP3, video o sticker con sonido usando *.saudio fijar* y luego a esta foto con *.saudio*.');
@@ -706,7 +693,7 @@ module.exports = {
         try { fs.unlinkSync(pending.path); } catch {}
         pendingAudios.delete(sender);
 
-        const autoCrop = keepBorders ? null : await detectAutoCropExpress(inputPath, probe, true);
+        const autoCrop = keepBorders ? null : await detectAutoCropSinBordes(inputPath, probe, true);
         const effW = autoCrop?.width || probe.width;
         const effH = autoCrop?.height || probe.height;
         const effRatio = (effW && effH) ? (effW / effH) : 0;
